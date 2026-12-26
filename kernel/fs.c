@@ -25,6 +25,8 @@
 // there should be one superblock per disk device, but we run with
 // only one device
 struct superblock sb; 
+static struct sleeplock balloc_lock;
+static uint balloc_hint;
 
 // Read the super block.
 static void
@@ -66,24 +68,48 @@ bzero(int dev, int bno)
 static uint
 balloc(uint dev)
 {
-  int b, bi, m;
+  uint start, b, end, bitmap_start, bitmap_end;
+  int bi, m, pass;
   struct buf *bp;
 
-  bp = 0;
-  for(b = 0; b < sb.size; b += BPB){
-    bp = bread(dev, BBLOCK(b, sb));
-    for(bi = 0; bi < BPB && b + bi < sb.size; bi++){
-      m = 1 << (bi % 8);
-      if((bp->data[bi/8] & m) == 0){  // Is block free?
-        bp->data[bi/8] |= m;  // Mark block in use.
-        log_write(bp);
-        brelse(bp);
-        bzero(dev, b + bi);
-        return b + bi;
+  // Start from the last successful allocation. Search the remainder of
+  // the bitmap first, then wrap once to find blocks freed below the hint.
+  // Serialize allocation and freeing so a concurrent bfree cannot be
+  // missed by a full scan and two allocators cannot race on the hint.
+  acquiresleep(&balloc_lock);
+  start = balloc_hint;
+  if(start >= sb.size)
+    start = 0;
+
+  for(pass = 0; pass < 2; pass++){
+    b = pass == 0 ? start : 0;
+    end = pass == 0 ? sb.size : start;
+    while(b < end){
+      bitmap_start = b - (b % BPB);
+      bitmap_end = bitmap_start + BPB;
+      if(bitmap_end > end)
+        bitmap_end = end;
+      bp = bread(dev, BBLOCK(b, sb));
+      while(b < bitmap_end){
+        bi = b - bitmap_start;
+        m = 1 << (bi % 8);
+        if((bp->data[bi/8] & m) == 0){  // Is block free?
+          bp->data[bi/8] |= m;  // Mark block in use.
+          log_write(bp);
+          brelse(bp);
+          balloc_hint = b + 1;
+          if(balloc_hint >= sb.size)
+            balloc_hint = 0;
+          releasesleep(&balloc_lock);
+          bzero(dev, b);
+          return b;
+        }
+        b++;
       }
+      brelse(bp);
     }
-    brelse(bp);
   }
+  releasesleep(&balloc_lock);
   printf("balloc: out of blocks\n");
   return 0;
 }
@@ -95,6 +121,7 @@ bfree(int dev, uint b)
   struct buf *bp;
   int bi, m;
 
+  acquiresleep(&balloc_lock);
   bp = bread(dev, BBLOCK(b, sb));
   bi = b % BPB;
   m = 1 << (bi % 8);
@@ -103,6 +130,7 @@ bfree(int dev, uint b)
   bp->data[bi/8] &= ~m;
   log_write(bp);
   brelse(bp);
+  releasesleep(&balloc_lock);
 }
 
 // Inodes.
@@ -184,6 +212,7 @@ iinit()
 {
   int i = 0;
   
+  initsleeplock(&balloc_lock, "balloc");
   initlock(&itable.lock, "itable");
   for(i = 0; i < NINODE; i++) {
     initsleeplock(&itable.inode[i].lock, "inode");
